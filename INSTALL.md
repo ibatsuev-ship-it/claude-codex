@@ -46,6 +46,7 @@ mkdir -p ~/.claude/skills
 cp -r skill/codex-cli ~/.claude/skills/codex-cli
 mkdir -p ~/.claude/codex-cli
 cp -r files     ~/.claude/codex-cli/files
+cp -r tests     ~/.claude/codex-cli/tests
 cp    README.md ~/.claude/codex-cli/
 ```
 
@@ -110,6 +111,8 @@ files/bin/codex-ask                 the codex wrapper
 files/CLAUDE.codex.md               the rules, installed as ~/.claude/codex-rules.md
 files/legacy/CLAUDE.codex.v1.md     the old inline block, used to migrate earlier installs
 files/codex-config.example.toml     excerpt of ~/.codex/config.toml
+tests/run-fake-tests.sh             edge-case tests of the wrapper on fake hc/codex/ps (no model calls)
+tests/fakes/                        the fake hc, codex and ps
 ```
 
 No tokens, keys or personal paths are included.

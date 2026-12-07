@@ -27,6 +27,13 @@ Write the prompt to a file first.
     not found or not readable, the call was busy, the thread did not match); this is not "no
     compactions".
   - `warning:` / `error:` lines.
+- **Inside Herdr** (`HC_TERMINAL_SOCKET` set) the wrapper runs codex in a Herdr sub-terminal under
+  this session and prints `herdr: codex runs in terminal tN` after `out_dir`; the user can peek at
+  it or kill it from the sidebar. The summary, answer and exit codes are the same, so read them as
+  usual. `--no-herdr` (or `CODEX_ASK_HERDR=0`) runs codex directly. Do not `hc kill` or `hc rm`
+  these terminals unless the user asks. `terminal tN ended without a result ... no codex process
+  of this call is left` means it was killed and the lock is free (check the workspace if codex
+  could edit files); `... NOT confirmed` - do not call the thread until the listed pids are gone.
 - **When something is off** - `status` not ok, `session_id: UNKNOWN`, no summary at all, auth or
   model errors that do not go away on retry, or output that makes no sense - read
   `~/.claude/codex-cli/README.md`, sections "Failure modes" and "Timeouts"; full events and stderr

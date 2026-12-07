@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Fake Herdr `hc` for codex-ask tests. Every call is logged to $FAKE_STATE/hc_calls.
+FAKE_HC_MODE for `run`:
+  normal       start the command, answer {"address": "t9"}
+  garbage      start the command, wait until the worker took the job, answer garbage (rc 0)
+  reused-name  as garbage, and the name now belongs to another live terminal t8 with other argv
+  vanish       as garbage but answer t9; `get` always says not_found
+  vanish-late  start the command after FAKE_LATE seconds (default 4), answer t9 at once; `get` not_found
+  refuse       start nothing, answer an error JSON (rc 2)
+  hang         start nothing, sleep 40 s"""
+import json, os, signal, subprocess, sys, time
+st = os.environ["FAKE_STATE"]
+mode = os.environ.get("FAKE_HC_MODE", "normal")
+db_path = f"{st}/hc.json"
+db = json.load(open(db_path)) if os.path.exists(db_path) else {}
+args = [a for a in sys.argv[1:] if a != "--json"]
+with open(f"{st}/hc_calls", "a") as fh:
+    fh.write(" ".join(args[:2]) + "\n")
+def save(): json.dump(db, open(db_path, "w"))
+def alive(pid):
+    try:
+        os.kill(pid, 0); return True
+    except OSError:
+        return False
+cmd = args[0]
+if cmd == "run":
+    if mode == "refuse":
+        print(json.dumps({"error": {"kind": "refused", "message": "fake refusal"}})); sys.exit(2)
+    if mode == "hang":
+        time.sleep(40); sys.exit(0)
+    argv = args[args.index("--") + 1:]
+    name = args[args.index("--name") + 1]
+    log = open(f"{st}/worker.log", "a")
+    run_argv = (["sh", "-c", 'sleep "$0"; exec "$@"', os.environ.get("FAKE_LATE", "4"), *argv]
+                if mode == "vanish-late" else argv)
+    p = subprocess.Popen(run_argv, stdout=log, stderr=log, start_new_session=True)
+    db["t9"] = {"address": "t9", "name": name, "argv": argv, "pid": p.pid}
+    if mode == "reused-name":
+        db["t8"] = {"address": "t8", "name": name, "argv": ["sh"], "pid": os.getpid()}
+    save()
+    if mode in ("garbage", "reused-name", "vanish"):
+        ctl = argv[-1]
+        for _ in range(100):
+            if os.path.exists(f"{ctl}/worker"):
+                break
+            time.sleep(0.1)
+    print(json.dumps({"address": "t9"}) if mode in ("normal", "vanish", "vanish-late") else "garbage reply")
+    sys.exit(0)
+if cmd == "get":
+    if mode.startswith("vanish"):
+        print(json.dumps({"error": {"kind": "not_found", "message": "no"}})); sys.exit(3)
+    key = args[1]
+    t = db.get(key) or next((v for v in db.values() if v["name"] == key and v["address"] == "t8"), None) \
+        or next((v for v in db.values() if v["name"] == key), None)
+    if not t:
+        print(json.dumps({"error": {"kind": "not_found", "message": "no"}})); sys.exit(3)
+    live = t["address"] == "t8" or alive(t["pid"])
+    print(json.dumps({"address": t["address"], "argv": t["argv"], "state": "live" if live else "finished"}))
+    sys.exit(0)
+if cmd == "kill":
+    with open(f"{st}/kills", "a") as fh:
+        fh.write(args[1] + "\n")
+    t = db.get(args[1])
+    if t and t["address"] != "t8":
+        try:
+            os.killpg(t["pid"], signal.SIGKILL)
+        except OSError:
+            pass
+    print("{}"); sys.exit(0)
+if cmd == "read":
+    print(json.dumps({"text": ""})); sys.exit(0)
+print(json.dumps({"error": {"kind": "unknown"}})); sys.exit(2)

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Fake ps: fails (exit 1, no output) while $FAKE_STATE/ps_broken exists, else the real ps.
+[ -f "$FAKE_STATE/ps_broken" ] && exit 1
+exec /bin/ps "$@"

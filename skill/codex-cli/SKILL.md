@@ -290,6 +290,14 @@ echo "SMOKE OK"
 Expected: both calls `status: ok (exit 0)`, the same `session_id` in both, the answers `stored`
 and `4242`. Then the model, the wrapper and thread continuation all work.
 
+Inside Herdr (`HC_TERMINAL_SOCKET` set) both calls print `herdr: codex runs in terminal tN` and
+run in sub-terminals of this session. Then also run the second call once with `--no-herdr` (a
+third prompt is not needed: ask for the number again) to check the direct path, and remove the
+finished smoke-test terminals with `hc rm tN`.
+
+If the wrapper itself was changed, also run `$PKG/tests/run-fake-tests.sh ~/.claude/bin/codex-ask`
+(fakes only, no model calls, about 90 s): it must end with `ALL PASSED`.
+
 ## 9. Report
 
 Briefly: codex version, primary and fallback model, where the wrapper is, whether
@@ -310,4 +318,6 @@ Details: `$PKG/README.md`, section "Failure modes". In short:
 | `Your access token could not be refreshed` | auth expired | retry once, then `! codex login` |
 | `session_id: UNKNOWN`, exit 1 | the event stream did not confirm the thread | look at `events.jsonl` in `out_dir` |
 | `compactions: unknown` | the thread log was not found | check `CODEX_HOME` and permissions |
-| exit 143 / 130 | the wrapper was stopped by a signal | codex is stopped, the thread is free; run `resume` again |
+| exit 143 / 130 | the wrapper was stopped by a signal | codex is stopped, the thread is free; run `resume` again - unless the summary says `NOT confirmed` |
+| `terminal tN ended without a result ... no codex process of this call is left` | the Herdr terminal was killed or the worker crashed | the lock is free; check the workspace if codex could edit; `resume`. If it repeats, `hc read tN` and `--no-herdr` |
+| `... NOT confirmed` / `Herdr's answer to hc run was unclear` | codex may still run, or Herdr hangs | wait for the listed pids / the `codex-...` terminal (`hc ls`); `--no-herdr` bypasses Herdr |

@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Fake `codex exec` for codex-ask tests: logs the call, emits a minimal JSON event stream, writes the answer.
+FAKE_CODEX_SLEEP: seconds to sleep mid-turn (to have time to kill it)."""
+import json, os, sys, time
+st = os.environ["FAKE_STATE"]
+args = sys.argv[1:]
+with open(f"{st}/codex_calls", "a") as fh:
+    fh.write(" ".join(args) + "\n")
+ans = args[args.index("-o") + 1]
+sid = args[-2] if "resume" in args else "00000000-0000-0000-0000-000000000000"
+sys.stdin.read()
+def ev(o): print(json.dumps(o), flush=True)
+ev({"type": "thread.started", "thread_id": sid})
+ev({"type": "turn.started"})
+time.sleep(float(os.environ.get("FAKE_CODEX_SLEEP", "0")))
+ev({"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": "fake-answer"}})
+with open(ans, "w") as fh:
+    fh.write("fake-answer\n")
+ev({"type": "turn.completed", "usage": {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1,
+                                        "reasoning_output_tokens": 0}})

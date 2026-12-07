@@ -12,6 +12,13 @@ summary and the answer. Exit status: codex's own; 75 when the thread is busy;
 128+N when codex died from signal N; 1 when codex exited 0 but the turn did
 not complete.
 
+Inside Herdr (HC_TERMINAL_SOCKET set, `hc` in PATH) the call runs in a Herdr
+sub-terminal of the calling agent (`hc run --bg --no-notify`), which shows
+readable progress and can be peeked at or killed from the sidebar; this
+process waits for it and prints the same summary. Killing that terminal stops
+codex with it. `--no-herdr` or CODEX_ASK_HERDR=0 runs codex directly, as in a
+plain terminal. If the sub-terminal cannot be started, the call runs directly.
+
 Cooperating codex-ask calls on one thread are serialized by a per-thread lock
 (a second caller gets 75 at once). A writer outside codex-ask can still race
 the compaction offset; codex itself refuses concurrent writers.
@@ -26,10 +33,12 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -39,6 +48,16 @@ SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 EXIT_BUSY = 75
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 BUSY_TEXT = "already has an active writer"
+BUSY_LINE = "BUSY: {} is using this thread right now - wait for it, do not start a second writer."
+
+STATE_DIR = Path.home() / ".cache" / "codex-ask"
+LOCK_DIR = STATE_DIR / "locks"
+RUNS_DIR = STATE_DIR / "runs"  # 0700; per Herdr call: job (with the caller's environment), worker, result
+WORKER_ARG = "__herdr-worker"
+HERDR_SOCKET_ENV = "HC_TERMINAL_SOCKET"
+HERDR_SWITCH_ENV = "CODEX_ASK_HERDR"  # "0": never use Herdr
+# Variables the sub-terminal keeps from Herdr instead of taking the caller's.
+TERMINAL_OWN = ("TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLUMNS", "LINES")
 
 
 def say(line: str = "") -> None:
@@ -205,66 +224,210 @@ def parse_events(path: Path) -> tuple[list[str], dict, list[str], bool, bool]:
     return ids, usage, list(dict.fromkeys(errors)), completed, failed
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(prog="codex-ask", description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = ap.add_subparsers(dest="mode", required=True)
-    for name in ("new", "resume"):
-        p = sub.add_parser(name)
-        if name == "resume":
-            p.add_argument("session_id")
-        p.add_argument("prompt_file")
-        p.add_argument("--dir", default=".", help="directory codex runs in (default: current)")
-        p.add_argument("--out", help="parent for the per-call output dir (default: the prompt's dir)")
-        if name == "new":
-            p.add_argument("--model", default=DEFAULT_MODEL)
-            p.add_argument("--sandbox", default="read-only",
-                           choices=list(SANDBOXES))
-            p.add_argument("--network", action="store_true",
-                           help="allow network; requires --sandbox workspace-write")
-            p.add_argument("--effort", choices=EFFORTS, help="reasoning effort override")
-    a = ap.parse_args()
+def lock_path(session_id: str) -> Path:
+    LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    return LOCK_DIR / f"{session_id}.lock"
 
-    if a.mode == "new" and a.network and a.sandbox != "workspace-write":
-        ap.error("--network requires --sandbox workspace-write")
-    session_arg = None
-    if a.mode == "resume":
-        session_arg = a.session_id.strip().lower()
-        if not UUID_RE.match(session_arg):
-            ap.error(f"not a session UUID: {a.session_id}")
 
-    prompt = Path(a.prompt_file).expanduser().resolve()
-    if not prompt.is_file():
-        ap.error(f"prompt file not found: {prompt}")
-    run_dir = Path(a.dir).expanduser().resolve()
-    if not run_dir.is_dir():
-        ap.error(f"--dir is not a directory: {run_dir}")
-    home = codex_home()
-    env = dict(os.environ, CODEX_HOME=str(home))
+def thread_busy(session_id: str) -> bool:
+    """True when another codex-ask call holds the thread's lock right now."""
+    with lock_path(session_id).open("a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
 
-    parent = Path(a.out).expanduser().resolve() if a.out else prompt.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    out = parent / f"codex-{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{secrets.token_hex(3)}"
-    out.mkdir()  # exclusive: never reuse another call's directory
+
+def busy_lines(session_id: str) -> list[str]:
+    return [f"session_id: {session_id}", f"status: FAILED (exit {EXIT_BUSY})",
+            BUSY_LINE.format("another codex-ask call")]
+
+
+# ---------------------------------------------------------------- progress
+
+def _one_line(text: object, limit: int) -> str:
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def _shell_command(cmd: object) -> str:
+    s = str(cmd or "")
+    m = re.match(r"^\S*/(?:zsh|bash|sh) -l?c (.*)$", s, re.S)
+    if m:
+        s = m.group(1)
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in "'\"":
+            s = s[1:-1]
+    return s
+
+
+class Progress:
+    """Prints codex's JSON events as short readable lines while it runs. Only
+    a display: any failure here turns it off and leaves the call alone."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.fh = None
+        self.buf = b""
+        self.on = True
+
+    def poll(self) -> None:
+        if not self.on:
+            return
+        try:
+            if self.fh is None:
+                if not self.path.exists():
+                    return
+                self.fh = self.path.open("rb")
+            self.buf += self.fh.read()
+            *lines, self.buf = self.buf.split(b"\n")
+            for raw in lines:
+                if raw.strip():
+                    self.show(json.loads(raw))
+        except Exception:  # noqa: BLE001 - display only
+            self.on = False  # silently: writing to a broken terminal may fail again
+
+    def show(self, ev: dict) -> None:
+        kind = ev.get("type")
+        item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+        it = item.get("type")
+        line = None
+        if kind == "thread.started":
+            line = f"thread {ev.get('thread_id')}"
+        elif kind == "turn.started":
+            line = "turn started"
+        elif kind == "turn.completed":
+            u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+            line = (f"turn completed (input {u.get('input_tokens')}, cached {u.get('cached_input_tokens')}, "
+                    f"output {u.get('output_tokens')})")
+        elif kind in ("turn.failed", "error"):
+            err = ev.get("error") if isinstance(ev.get("error"), dict) else ev
+            line = "ERROR " + _one_line(err.get("message") if isinstance(err, dict) else err, 400)
+        elif kind == "item.started" and it == "command_execution":
+            line = "$ " + _one_line(_shell_command(item.get("command")), 300)
+        elif kind == "item.completed":
+            if it == "command_execution":
+                code = item.get("exit_code")
+                line = f"  exit {code}" if code not in (0, None) else None
+            elif it == "agent_message":
+                line = "codex: " + _one_line(item.get("text"), 600)
+            elif it == "reasoning":
+                line = "(thinking) " + _one_line(item.get("text"), 200)
+            elif it == "file_change":
+                ch = item.get("changes") if isinstance(item.get("changes"), list) else []
+                paths = ", ".join(str(c.get("path")) for c in ch if isinstance(c, dict))
+                line = "edit: " + _one_line(paths or item, 300)
+            elif it == "mcp_tool_call":
+                line = f"tool: {item.get('server')}.{item.get('tool')}"
+            elif it == "web_search":
+                line = "search: " + _one_line(item.get("query"), 200)
+            elif it == "todo_list":
+                line = "plan updated"
+            elif it == "error":
+                line = "ERROR " + _one_line(item.get("message"), 400)
+            elif it:
+                line = it
+        if line:
+            say(f"{time.strftime('%H:%M:%S')} {line}")
+
+
+# ---------------------------------------------------------------- process tree
+
+class Tree:
+    """Remembers codex's descendants so an interrupted call can stop them too.
+    codex starts its tool commands in their own process groups and does not
+    end them when it is signalled; once codex is gone they are reparented to
+    launchd and can no longer be found from codex's pid. Each process is
+    remembered with its start time, and is signalled only if a process with
+    that pid and start time still exists."""
+
+    def __init__(self, root: int) -> None:
+        self.root = root
+        self.root_done = False  # set once codex is reaped: its pid may then belong to anyone
+        self.known: dict[int, str] = {}  # pid -> start time
+        self.own_pgid = os.getpgrp()
+
+    @staticmethod
+    def table() -> dict[int, tuple[int, int, str]]:
+        """pid -> (ppid, pgid, start time) of every process."""
+        try:
+            p = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,lstart="],
+                               capture_output=True, text=True, errors="replace", timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        rows: dict[int, tuple[int, int, str]] = {}
+        for line in p.stdout.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit():
+                rows[int(parts[0])] = (int(parts[1]), int(parts[2]), parts[3].strip())
+        return rows
+
+    def refresh(self) -> dict[int, tuple[int, int, str]]:
+        """Adds codex's current descendants; returns the process table."""
+        rows = self.table()
+        if self.root_done:
+            return rows
+        kids: dict[int, list[int]] = {}
+        for pid, (ppid, _pg, _st) in rows.items():
+            kids.setdefault(ppid, []).append(pid)
+        stack, seen = [self.root], {self.root}
+        while stack:
+            for pid in kids.get(stack.pop(), []):
+                if pid not in seen:
+                    seen.add(pid)
+                    self.known[pid] = rows[pid][2]
+                    stack.append(pid)
+        return rows
+
+    def kill(self, sig: int) -> None:
+        """Signals the remembered descendants that still exist (same pid and
+        start time): whole groups they lead, the others one by one. Called
+        from the main loop only, never from a signal handler."""
+        rows = self.refresh()
+        live = {pid: rows[pid][1] for pid, st in self.known.items() if pid in rows and rows[pid][2] == st}
+        groups = {pg for pid, pg in live.items() if pg == pid and pg > 1 and pg != self.own_pgid}
+        for pg in groups:
+            try:
+                os.killpg(pg, sig)
+            except OSError:
+                pass
+        for pid, pg in live.items():
+            if pg not in groups:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+
+
+# ---------------------------------------------------------------- the call
+
+def run_codex(job: dict, in_terminal: bool, stop: list[int] | None = None) -> tuple[int, list[str]]:
+    """Run codex once and return (exit status, report lines after out_dir).
+
+    in_terminal: running as the Herdr worker. codex then stays in this
+    process group, so ending the terminal (hc kill, the parent agent exiting)
+    also ends codex and everything it started; the lock goes with them.
+    Directly, codex gets its own session and signals are passed on to it."""
+    session_arg = job["session"]
+    home = Path(job["home"])
+    run_dir = Path(job["run_dir"])
+    prompt = Path(job["prompt"])
+    out = Path(job["out"])
     events, stderr_log, answer = out / "events.jsonl", out / "stderr.log", out / "answer.md"
-    say(f"out_dir: {out}")
+    env = dict(os.environ, CODEX_HOME=str(home))
+    rep: list[str] = []
 
     lock_fh = None
     before = None  # (path, inode, offset) of the resumed rollout
     pinned: list[str] = []  # args that keep a resumed thread on its own settings
     unpinned: list[str] = []
     if session_arg:
-        lock_dir = Path.home() / ".cache" / "codex-ask" / "locks"
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        lock_fh = (lock_dir / f"{session_arg}.lock").open("a")
+        lock_fh = lock_path(session_arg).open("a")
         try:
             fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            say(f"session_id: {session_arg}")
-            say(f"status: FAILED (exit {EXIT_BUSY})")
-            say("BUSY: another codex-ask call is using this thread right now - wait for it, "
-                "do not start a second writer.")
-            return EXIT_BUSY
+            lock_fh.close()
+            return EXIT_BUSY, busy_lines(session_arg)
         try:
             path = find_rollout(home, session_arg)
             if path is not None:
@@ -278,63 +441,110 @@ def main() -> int:
     if session_arg:
         cmd += ["resume"]
     cmd += ["--json", "--skip-git-repo-check", "-o", str(answer)]
-    if a.mode == "new":
-        cmd += ["--model", a.model, "--sandbox", a.sandbox, "-C", str(run_dir)]
-        if a.network:
+    if not session_arg:
+        cmd += ["--model", job["model"], "--sandbox", job["sandbox"], "-C", str(run_dir)]
+        if job["network"]:
             cmd += ["-c", "sandbox_workspace_write.network_access=true"]
-        if a.effort:
-            cmd += ["-c", f'model_reasoning_effort="{a.effort}"']
+        if job["effort"]:
+            cmd += ["-c", f'model_reasoning_effort="{job["effort"]}"']
         cmd += ["-"]
     else:
         cmd += pinned + [session_arg, "-"]
 
     child: subprocess.Popen | None = None
-    stop_signal = [0]
+    stop_signal = stop if stop is not None else [0]  # shared with the caller: a pending stop survives
 
-    def forward(signum, _frame):
-        stop_signal[0] = signum
-        if child is not None:
-            try:
-                os.killpg(child.pid, signum)
-            except OSError:
-                pass
+    def signal_child(signum: int) -> None:
+        if child is None or child.returncode is not None:
+            return
+        try:
+            if in_terminal:
+                os.kill(child.pid, signum)
+            else:
+                os.killpg(child.pid, signum)  # codex is not reaped yet: its group id is still its own
+        except OSError:
+            pass
+
+    def on_signal(signum, _frame):  # only a flag: the main loop does the work
+        stop_signal[0] = stop_signal[0] or signum
 
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(s, forward)
+        signal.signal(s, on_signal)
 
+    def give_up(rc: int, lines: list[str]) -> tuple[int, list[str]]:
+        if lock_fh is not None:
+            lock_fh.close()
+        return rc, lines
+
+    if stop_signal[0]:
+        rc = 128 + stop_signal[0]
+        return give_up(rc, [f"session_id: {session_arg or 'UNKNOWN'}", f"status: FAILED (exit {rc})",
+                            f"interrupted: codex-ask received signal {stop_signal[0]} before codex started; "
+                            "nothing ran"])
+
+    progress = Progress(events) if in_terminal else None
+    files = []
     try:
-        with prompt.open("rb") as stdin, events.open("wb") as ev_fh, stderr_log.open("wb") as err_fh:
-            child = subprocess.Popen(cmd, stdin=stdin, stdout=ev_fh, stderr=err_fh,
-                                     cwd=run_dir, env=env, start_new_session=True)
-            deadline = None
-            while True:
-                try:
-                    rc = child.wait(timeout=0.5)
-                    break
-                except subprocess.TimeoutExpired:
-                    if stop_signal[0]:
-                        deadline = deadline or time.monotonic() + 10
-                        if time.monotonic() > deadline:
-                            try:
-                                os.killpg(child.pid, signal.SIGKILL)
-                            except OSError:
-                                pass
-            if stop_signal[0]:
-                # The direct child is gone; stop anything left in its process group.
-                for sig in (signal.SIGTERM, signal.SIGKILL):
-                    try:
-                        os.killpg(child.pid, sig)
-                    except OSError:
-                        break
-                    time.sleep(0.5)
-    except FileNotFoundError:
-        say("status: FAILED (exit 127)")
-        say("error: `codex` not found in PATH")
-        return 127
-    except OSError as exc:
-        say("status: FAILED (exit 1)")
-        say(f"error: could not start codex: {exc}")
-        return 1
+        try:
+            for path, mode in ((prompt, "rb"), (events, "wb"), (stderr_log, "wb")):
+                files.append(path.open(mode))
+        except OSError as exc:
+            return give_up(1, ["status: FAILED (exit 1)", f"error: could not open the call's files: {exc}"])
+        try:
+            child = subprocess.Popen(cmd, stdin=files[0], stdout=files[1], stderr=files[2],
+                                     cwd=run_dir, env=env, start_new_session=not in_terminal)
+        except FileNotFoundError:
+            return give_up(127, ["status: FAILED (exit 127)", "error: `codex` not found in PATH"])
+        except OSError as exc:
+            return give_up(1, ["status: FAILED (exit 1)", f"error: could not start codex: {exc}"])
+    finally:
+        for fh in files:
+            fh.close()  # codex has its own copies
+
+    tree = Tree(child.pid)
+    try:
+        deadline = None      # set when the stop signal has been passed on
+        next_scan = next_show = 0.0
+        while True:
+            try:
+                rc = child.wait(timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            now = time.monotonic()
+            if stop_signal[0] and deadline is None:
+                # Commands first: once codex is gone they cannot be found from it.
+                tree.kill(stop_signal[0])
+                signal_child(stop_signal[0])
+                deadline = now + 10
+            elif deadline is not None and now > deadline:
+                tree.kill(signal.SIGKILL)
+                signal_child(signal.SIGKILL)
+                deadline = now + 10
+            if deadline is None and now >= next_scan:
+                tree.refresh()
+                next_scan = time.monotonic() + 1
+            if progress and now >= next_show:
+                progress.poll()
+                next_show = now + 0.5
+    except BaseException:
+        # Anything unexpected while codex runs: stop it and its commands before
+        # the lock can go, then let the error be reported.
+        tree.kill(signal.SIGKILL)
+        signal_child(signal.SIGKILL)
+        child.wait()
+        raise
+    tree.root_done = True
+    if progress:
+        progress.poll()
+    if stop_signal[0]:
+        # codex is gone; stop the commands it left behind. In Herdr there is no
+        # time for a grace period: SIGKILL follows the hangup within a second.
+        sigs = (signal.SIGKILL,) if in_terminal else (signal.SIGTERM, signal.SIGKILL)
+        for sig in sigs:
+            tree.kill(sig)
+            if sig != sigs[-1]:
+                time.sleep(0.5)
 
     if rc < 0:
         rc = 128 - rc
@@ -404,31 +614,535 @@ def main() -> int:
     if lock_fh is not None:
         lock_fh.close()
 
-    say(f"session_id: {session_id or 'UNKNOWN'}")
-    say(f"status: {'ok' if rc == 0 else 'FAILED'} (exit {rc})")
+    rep.append(f"session_id: {session_id or 'UNKNOWN'}")
+    rep.append(f"status: {'ok' if rc == 0 else 'FAILED'} (exit {rc})")
     if stop_signal[0]:
-        say(f"interrupted: codex-ask received signal {stop_signal[0]} and passed it to codex")
+        rep.append(f"interrupted: codex-ask received signal {stop_signal[0]} and passed it to codex")
     if usage:
-        say("usage: input {} (cached {}), output {}, reasoning {}".format(
+        rep.append("usage: input {} (cached {}), output {}, reasoning {}".format(
             usage.get("input_tokens"), usage.get("cached_input_tokens"),
             usage.get("output_tokens"), usage.get("reasoning_output_tokens")))
-    say(compaction_line)
+    rep.append(compaction_line)
     if busy:
-        say("BUSY: another process is writing to this thread right now - wait for it, "
-            "do not start a second writer.")
+        rep.append(BUSY_LINE.format("another process"))
     for n in notes:
-        say(f"warning: {n}")
+        rep.append(f"warning: {n}")
     for e in errors[-3:]:
-        say(f"error: {e}")
+        rep.append(f"error: {e}")
     if rc != 0:
         tail = [l for l in err_text.splitlines() if l.strip()][-8:]
         if tail:
-            say("stderr (tail):")
-            for l in tail:
-                say(f"  {l}")
-    if answer.is_file() and answer.stat().st_size:
-        say("----- answer -----" if rc == 0 else "----- answer (run FAILED - may be incomplete) -----")
-        say(answer.read_text(encoding="utf-8", errors="replace").rstrip())
+            rep.append("stderr (tail):")
+            rep.extend(f"  {l}" for l in tail)
+    rep.extend(answer_lines(answer, rc))
+    return rc, rep
+
+
+def answer_lines(answer: Path, rc: int) -> list[str]:
+    try:
+        if answer.is_file() and answer.stat().st_size:
+            head = "----- answer -----" if rc == 0 else "----- answer (run FAILED - may be incomplete) -----"
+            return [head, answer.read_text(encoding="utf-8", errors="replace").rstrip()]
+    except OSError:
+        pass
+    return []
+
+
+# ---------------------------------------------------------------- Herdr
+
+def herdr_hc() -> str | None:
+    """`hc` when this process runs inside Herdr and may use it, else None."""
+    if os.environ.get(HERDR_SWITCH_ENV, "").strip() == "0":
+        return None
+    sock = os.environ.get(HERDR_SOCKET_ENV)
+    if not sock or not Path(sock).exists():
+        return None
+    return shutil.which("hc")
+
+
+def hc_json(hc: str, args: list[str], timeout: float = 15) -> dict | None:
+    """Run `hc ... --json`; its JSON object, or None when hc failed to answer."""
+    try:
+        p = subprocess.run([hc, *args, "--json"], capture_output=True, text=True, errors="replace", timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    try:
+        data = json.loads(p.stdout)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def proc_start(pid: int) -> str | None:
+    """Start time of process pid; "" if there is no such process; None if ps failed."""
+    try:
+        p = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, errors="replace", timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    st = p.stdout.strip()
+    if st:
+        return st
+    # Empty output: no such process - or a ps that failed. Ask the kernel.
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return ""
+    except OSError:
+        return None
+    return None
+
+
+def alive(ident: tuple[int, str] | None) -> bool | None:
+    """Is the process with this (pid, start time) still running? None: cannot tell."""
+    if ident is None:
+        return None
+    st = proc_start(ident[0])
+    if st is None:
+        return None
+    if ident[1] == "?":  # the worker could not read its own start time
+        return None if st else False
+    return st == ident[1]
+
+
+def codex_pids(out: Path) -> list[int] | None:
+    """codex processes of this call (their command line names this call's
+    answer file); None when the process list could not be read."""
+    marker = str(out / "answer.md")
+    try:
+        p = subprocess.run(["ps", "-A", "-o", "pid=,command="], capture_output=True, text=True, errors="replace", timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode != 0 or not p.stdout.strip():
+        return None
+    pids = []
+    for line in p.stdout.splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if pid.isdigit() and marker in command and int(pid) != os.getpid():
+            pids.append(int(pid))
+    return pids
+
+
+def lock_held(session_id: str | None) -> bool | None:
+    """Is a resumed thread's lock still held? False for a new thread (no lock); None: cannot tell."""
+    if not session_id:
+        return False
+    try:
+        return thread_busy(session_id)
+    except OSError:
+        return None
+
+
+def write_private(path: Path, data: str, exclusive: bool = False) -> None:
+    """Write a 0600 file atomically (rename), or exclusively (O_EXCL)."""
+    target = path if exclusive else path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | (0 if exclusive else os.O_TRUNC), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(data)
+    if not exclusive:
+        os.replace(target, path)
+
+
+def take_back(ctl: Path) -> bool:
+    """Withdraw a job no worker has taken. True: no worker will ever run it."""
+    try:
+        (ctl / "job.json").unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def session_line(out: Path, expected: str | None) -> str:
+    ids, *_ = parse_events(out / "events.jsonl")
+    distinct = list(dict.fromkeys(ids))
+    ok = len(distinct) == 1 and bool(UUID_RE.match(distinct[0])) and expected in (None, distinct[0])
+    return f"session_id: {distinct[0] if ok else 'UNKNOWN'}"
+
+
+def not_started(stop: list[int], expected: str | None, why: str) -> tuple[int, list[str]]:
+    rc = 128 + stop[0] if stop[0] else 1
+    head = (f"interrupted: codex-ask received signal {stop[0]} before codex started" if stop[0]
+            else f"error: {why}")
+    return rc, [f"session_id: {expected or 'UNKNOWN'}", f"status: FAILED (exit {rc})", head + "; nothing ran"]
+
+
+def via_herdr(hc: str, job: dict, stop: list[int]) -> tuple[int, list[str]] | None:
+    """Run the call in a Herdr sub-terminal and wait for it. None: no worker
+    will run it (Herdr refused), so the caller may run codex directly.
+
+    The job goes to a private control directory (0700, outside anything codex
+    can write). A worker takes it with an atomic rename; the waiting side can
+    withdraw it with an unlink. Exactly one of the two succeeds, so a call
+    whose launch is unclear never runs twice."""
+    out = Path(job["out"])
+    expected = job["session"]
+    ctl = RUNS_DIR / out.name
+    name = "codex-" + "-".join(out.name.rsplit("-", 2)[-2:])  # caller pid + random suffix
+
+    created = False
+    try:
+        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(STATE_DIR, 0o700)
+        os.chmod(RUNS_DIR, 0o700)
+        ctl.mkdir(mode=0o700)
+        created = True
+        write_private(ctl / "job.json", json.dumps(job), exclusive=True)
+    except OSError as exc:
+        if created:
+            shutil.rmtree(ctl, ignore_errors=True)
+        if stop[0]:
+            return not_started(stop, expected, "")
+        say(f"warning: could not prepare the Herdr job ({exc}) - running codex directly")
+        return None
+    if stop[0]:
+        take_back(ctl)
+        shutil.rmtree(ctl, ignore_errors=True)
+        return not_started(stop, expected, "")
+
+    cmd = [hc, "run", "--bg", "--json", "--no-notify", "--name", name, "--cwd", job["run_dir"],
+           "--", sys.executable, "-I", str(Path(__file__).resolve()), WORKER_ARG, str(ctl)]
+    addr = None
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=30)
+        try:
+            reply = json.loads(p.stdout)
+        except ValueError:
+            reply = None
+        if isinstance(reply, dict) and p.returncode == 0 and isinstance(reply.get("address"), str):
+            addr = reply["address"]
+        elif isinstance(reply, dict) and isinstance(reply.get("error"), dict):
+            why = _one_line(reply["error"].get("message") or reply["error"], 300)
+        else:
+            why = _one_line(p.stdout or p.stderr or f"exit {p.returncode}", 300)
+    except subprocess.TimeoutExpired:
+        why = "`hc run` did not answer in 30 s"
+    except OSError as exc:
+        why = f"could not run hc: {exc}"
+
+    if addr is None:
+        # Refused or unclear. Whoever gets the job first decides.
+        if take_back(ctl):
+            shutil.rmtree(ctl, ignore_errors=True)
+            if stop[0]:
+                return not_started(stop, expected, "")
+            say(f"warning: Herdr did not start the codex terminal ({why}) - running codex directly")
+            return None
+        # A worker took it. Use its terminal only if it is provably this call's.
+        info = hc_json(hc, ["get", name])
+        argv = info.get("argv") if isinstance(info, dict) else None
+        if isinstance(argv, list) and str(ctl) in argv and isinstance(info.get("address"), str):
+            addr = info["address"]
+        else:
+            say(f"warning: Herdr's answer to `hc run` was unclear ({why}) but a worker took the call; "
+                "its terminal is unknown - following the worker itself")
+    if addr:
+        say(f"herdr: codex runs in terminal {addr} ({name}); peek at it in the sidebar, "
+            f"`hc kill {addr}` stops it")
+    return wait_herdr(hc, addr, ctl, out, expected, stop)
+
+
+def read_worker(ctl: Path) -> tuple[int, str] | None:
+    try:
+        pid, st = (ctl / "worker").read_text(encoding="utf-8").split("\n", 1)
+        return int(pid), st.strip()
+    except (OSError, ValueError):
+        return None
+
+
+def wait_herdr(hc: str, addr: str | None, ctl: Path, out: Path, expected: str | None,
+               stop: list[int]) -> tuple[int, list[str]]:
+    """Wait for the worker's result. addr None: the terminal is unknown, the
+    worker is followed by its pid and start time only."""
+    result = ctl / "result.json"
+    label = f"terminal {addr}" if addr else "the worker's terminal"  # for messages; addr may be dropped
+    started = time.monotonic()
+    worker: tuple[int, str] | None = None  # (pid, start time) the worker reported
+    ended: dict | None = None   # how the call ended without a result ({}: worker seen gone)
+    doubt = ""                  # why the end of the call could not be confirmed
+    cancel_at: float | None = None   # first attempt to stop the call
+    last_cancel = 0.0
+    last_check = 0.0
+    hc_down_since: float | None = None
+    blind_since: float | None = None  # neither Herdr nor the process table can see the worker
+
+    def stop_call(now: float) -> None:
+        nonlocal last_cancel
+        last_cancel = now
+        done = False
+        if addr:
+            r = hc_json(hc, ["kill", addr])
+            done = isinstance(r, dict) and "error" not in r
+        if not done and alive(worker):
+            try:  # Herdr did not take it: ask the worker itself (it stops codex)
+                os.kill(worker[0], signal.SIGTERM)
+            except OSError:
+                pass
+
+    while not result.exists():
+        now = time.monotonic()
+        if worker is None:
+            worker = read_worker(ctl)
+        if worker is None and now - started > 60 and cancel_at is None:
+            if take_back(ctl):  # no worker ever took the job: nothing can run any more
+                if addr:
+                    hc_json(hc, ["kill", addr])
+                shutil.rmtree(ctl, ignore_errors=True)
+                return not_started(stop, expected, f"the worker in {label} did not start within 60 s")
+            if not addr:
+                doubt = "the worker took the call but never reported its pid, and its terminal is unknown"
+                break
+            cancel_at = now  # it took the job but never reported: end its terminal
+            stop_call(now)
+        if stop[0] and cancel_at is None:
+            if take_back(ctl):
+                if addr:
+                    hc_json(hc, ["kill", addr])
+                shutil.rmtree(ctl, ignore_errors=True)
+                return not_started(stop, expected, "")
+            cancel_at = now
+            stop_call(now)
+        elif cancel_at is not None and now - last_cancel >= 2:
+            stop_call(now)  # again: a lost kill must not leave codex running
+        if cancel_at is not None and now - cancel_at > 15:
+            doubt = "the call did not end within 15 s of being stopped"
+            break
+        if now - last_check >= 2:
+            last_check = now
+            info = hc_json(hc, ["get", addr]) if addr else None
+            if isinstance(info, dict) and isinstance(info.get("error"), dict):
+                if info["error"].get("kind") == "not_found":
+                    # Not proof of anything: follow the worker itself from now on.
+                    say(f"warning: Herdr no longer knows terminal {addr} - following the worker itself")
+                    addr = None
+                info = None
+            if info is not None:
+                hc_down_since = blind_since = None
+                if info.get("state") != "live":
+                    ended = info
+                    break
+            else:
+                hc_down_since = hc_down_since or now
+                state = alive(worker)
+                if state is False:
+                    ended = {}
+                    break
+                if state is True:
+                    blind_since = None
+                elif worker is not None:
+                    blind_since = blind_since or now
+                    if now - blind_since > 60:
+                        doubt = "neither Herdr nor the process table can tell whether the worker still runs"
+                        break
+                if worker is None and now - hc_down_since > 60:
+                    doubt = "Herdr stopped answering and the worker never reported"
+                    break
+        time.sleep(0.25)
+
+    where = label
+    if ended is not None:
+        time.sleep(0.5)  # a result written just before the terminal ended
+    if result.exists():
+        try:
+            data = json.loads(result.read_text(encoding="utf-8"))
+            rc = int(data["rc"])
+            lines = [str(l) for l in data["lines"]]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            rc, lines = 1, ["session_id: UNKNOWN", "status: FAILED (exit 1)",
+                            f"error: unreadable result from {where}: {exc}"]
+        if stop[0]:
+            rc = 128 + stop[0]
+            lines = [re.sub(r"^status: \S+ \(exit \d+\)$", f"status: FAILED (exit {rc})", l) for l in lines]
+            lines.insert(2, f"interrupted: codex-ask received signal {stop[0]} and stopped {where}")
+        shutil.rmtree(ctl, ignore_errors=True)
+        return rc, lines
+
+    # No result: the worker ended without one (killed, crashed) or cannot be observed.
+    _ids, _usage, errors, _c, _f = parse_events(out / "events.jsonl")
+    info = ended or {}
+    code, sig = info.get("exit_code"), info.get("signal")
+    if stop[0]:
+        rc = 128 + stop[0]
+    elif isinstance(sig, int) and sig:
+        rc = 128 + sig
+    elif isinstance(code, int) and code:
+        rc = code
+    else:
+        rc = 1
+    lines = [session_line(out, expected), f"status: FAILED (exit {rc})"]
+    how = ", ".join(f"{k} {info[k]}" for k in ("reason", "exit_code", "signal") if info.get(k) is not None)
+    terminal_gone = info.get("state") == "finished"  # Herdr saw the terminal's program exit
+    if worker is None:
+        worker = read_worker(ctl)  # it may have reported since the last look
+    if worker is None and not terminal_gone and take_back(ctl):
+        shutil.rmtree(ctl, ignore_errors=True)
+        return not_started(stop, expected, f"the worker in {where} never started")
+    if worker is None:
+        how = (how + "; " if how else "") + "the worker never reported"
+    left = codex_pids(out)
+    w_alive = False if (worker is None and terminal_gone) else alive(worker)
+    held = lock_held(expected)
+    doubts = [doubt] if doubt else []
+    if left is None:
+        doubts.append("could not list processes")
+    elif left:
+        doubts.append("codex is still running: pid " + ", ".join(map(str, left)))
+    if w_alive is None:
+        doubts.append("could not check the worker")
+    elif w_alive:
+        doubts.append(f"the worker is still running: pid {worker[0]}")
+    if held is None:
+        doubts.append("could not check the thread lock")
+    elif held:
+        doubts.append("the thread lock is still held")
+    if stop[0]:
+        lines.append(f"interrupted: codex-ask received signal {stop[0]} and "
+                     + ("asked the call to stop" if doubts else f"stopped {where}"))
+    if doubts:
+        lines.append(f"error: {where} ended without a result ({how or 'no details'}) and the end of the call "
+                     f"is NOT confirmed: {'; '.join(doubts)}. Do not call this thread again until that is "
+                     "resolved (`hc ls`, `ps -p <pid>`).")
+    else:
+        lines.append(f"error: {where} ended without a result ({how or 'no details'}); no codex process of "
+                     "this call is left and the thread lock is free. If codex could edit files, check the "
+                     "workspace before calling again.")
+        shutil.rmtree(ctl, ignore_errors=True)
+    lines.append("compactions: not checked")
+    for e in errors[-3:]:
+        lines.append(f"error: {e}")
+    screen = hc_json(hc, ["read", addr, "--lines", "20"]) if addr else None
+    text = screen.get("text") if isinstance(screen, dict) else None
+    if isinstance(text, str) and text.strip():
+        lines.append("terminal (tail):")
+        lines.extend(f"  {l}" for l in [l for l in text.splitlines() if l.strip()][-10:])
+    lines.extend(answer_lines(out / "answer.md", rc))
+    return rc, lines
+
+
+def herdr_worker(ctl_arg: str) -> int:
+    """Runs inside the Herdr sub-terminal."""
+    global LOCK_DIR
+    ctl = Path(ctl_arg)
+    taken = ctl / "job.taken"
+    try:
+        os.rename(ctl / "job.json", taken)  # atomic: either this worker or the caller owns the call
+    except OSError:
+        say("codex-ask: the caller withdrew this call - nothing to do")
+        return 1
+    try:
+        job = json.loads(taken.read_text(encoding="utf-8"))
+        taken.unlink()
+        own = {k: v for k, v in os.environ.items() if k.startswith("HC_") or k in TERMINAL_OWN}
+        env = {k: v for k, v in job["env"].items() if not (k.startswith("HC_") or k in TERMINAL_OWN)}
+        os.environ.clear()
+        os.environ.update(env)
+        os.environ.update(own)
+        os.umask(int(job["umask"]))
+        LOCK_DIR = Path(job["lock_dir"])
+        write_private(ctl / "worker", f"{os.getpid()}\n{proc_start(os.getpid()) or '?'}")
+        out = Path(job["out"])
+        what = f"resume {job['session']}" if job["session"] else f"new thread ({job['model']}, {job['sandbox']})"
+        say(f"codex-ask: {what}")
+        say(f"dir: {job['run_dir']}")
+        say(f"out_dir: {out}")
+        try:
+            head = Path(job["prompt"]).read_text(encoding="utf-8", errors="replace").strip().splitlines()
+        except OSError:
+            head = []
+        if head:
+            say("prompt: " + _one_line(" ".join(head[:6]), 300))
+        say("-" * 40)
+        rc, lines = run_codex(job, in_terminal=True)
+    except Exception:  # noqa: BLE001 - report instead of leaving the caller without a result
+        rc = 1
+        lines = ["session_id: UNKNOWN", "status: FAILED (exit 1)", "error: codex-ask worker crashed:"]
+        lines += ["  " + l for l in traceback.format_exc().rstrip().splitlines()]
+    try:
+        write_private(ctl / "result.json", json.dumps({"rc": rc, "lines": lines}))
+    except OSError as exc:
+        say(f"error: could not write the result: {exc}")
+    say("-" * 40)
+    for l in lines:
+        say(l)
+    return rc
+
+
+# ---------------------------------------------------------------- main
+
+def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == WORKER_ARG:
+        return herdr_worker(sys.argv[2])
+
+    ap = argparse.ArgumentParser(prog="codex-ask", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="mode", required=True)
+    for name in ("new", "resume"):
+        p = sub.add_parser(name)
+        if name == "resume":
+            p.add_argument("session_id")
+        p.add_argument("prompt_file")
+        p.add_argument("--dir", default=".", help="directory codex runs in (default: current)")
+        p.add_argument("--out", help="parent for the per-call output dir (default: the prompt's dir)")
+        p.add_argument("--no-herdr", action="store_true",
+                       help="run codex directly even inside Herdr (also: CODEX_ASK_HERDR=0)")
+        if name == "new":
+            p.add_argument("--model", default=DEFAULT_MODEL)
+            p.add_argument("--sandbox", default="read-only",
+                           choices=list(SANDBOXES))
+            p.add_argument("--network", action="store_true",
+                           help="allow network; requires --sandbox workspace-write")
+            p.add_argument("--effort", choices=EFFORTS, help="reasoning effort override")
+    a = ap.parse_args()
+
+    if a.mode == "new" and a.network and a.sandbox != "workspace-write":
+        ap.error("--network requires --sandbox workspace-write")
+    session_arg = None
+    if a.mode == "resume":
+        session_arg = a.session_id.strip().lower()
+        if not UUID_RE.match(session_arg):
+            ap.error(f"not a session UUID: {a.session_id}")
+
+    prompt = Path(a.prompt_file).expanduser().resolve()
+    if not prompt.is_file():
+        ap.error(f"prompt file not found: {prompt}")
+    run_dir = Path(a.dir).expanduser().resolve()
+    if not run_dir.is_dir():
+        ap.error(f"--dir is not a directory: {run_dir}")
+    home = codex_home()
+
+    parent = Path(a.out).expanduser().resolve() if a.out else prompt.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    out = parent / f"codex-{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{secrets.token_hex(3)}"
+    out.mkdir()  # exclusive: never reuse another call's directory
+    say(f"out_dir: {out}")
+
+    job = {
+        "session": session_arg, "prompt": str(prompt), "run_dir": str(run_dir), "home": str(home),
+        "out": str(out), "model": getattr(a, "model", None), "sandbox": getattr(a, "sandbox", None),
+        "network": bool(getattr(a, "network", False)), "effort": getattr(a, "effort", None),
+    }
+
+    stop = [0]  # one stop flag for the whole call, whichever way it runs
+
+    def on_signal(signum, _frame):
+        stop[0] = stop[0] or signum
+
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, on_signal)
+
+    outcome = None
+    hc = None if a.no_herdr else herdr_hc()
+    if hc:
+        if session_arg and thread_busy(session_arg):
+            outcome = (EXIT_BUSY, busy_lines(session_arg))  # no terminal for a call that cannot run
+        else:
+            umask = os.umask(0o077)
+            os.umask(umask)
+            outcome = via_herdr(hc, dict(job, env=dict(os.environ, CODEX_HOME=str(home)),
+                                         umask=umask, lock_dir=str(LOCK_DIR)), stop)
+    if outcome is None:
+        outcome = run_codex(job, in_terminal=False, stop=stop)
+    rc, lines = outcome
+    for line in lines:
+        say(line)
     return rc
 
 
