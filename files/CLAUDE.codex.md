@@ -15,7 +15,9 @@ Write the prompt to a file first.
   `--effort xhigh` (only when the user asks), `--sandbox workspace-write` (only when codex must
   edit files and the user agreed), `--network` (only with workspace-write), `--out <dir>`.
 - **Continue a thread:** `~/.claude/bin/codex-ask resume <session_id> --title "..." --dir <same dir> <prompt file>`.
-  Model, sandbox and effort stay as the thread was created; do not try to override them.
+  Model, sandbox and effort stay as the thread was created; do not try to override them. (If the
+  wrapper cannot read them from the thread's log, a `warning:` names the ones that fell back to
+  the `~/.codex/config.toml` defaults.)
 - **`--title` on every call, new and resume:** 3-8 words a person understands without context -
   the task and the round ("Billing retry fix - review, round 2"), in the language you use with the
   user. It names the Herdr sub-terminal and heads its screen; without it the prompt's first line
@@ -33,12 +35,13 @@ Write the prompt to a file first.
   - `warning:` / `error:` lines.
 - **Inside Herdr** (`HC_TERMINAL_SOCKET` set) the wrapper runs codex in a Herdr sub-terminal under
   this session and prints `herdr: codex runs in terminal tN` after `out_dir`; the user can peek at
-  it or kill it from the sidebar. Its screen shows the whole prompt, so write the prompt so that
+  it or kill it from the sidebar. Its screen shows the prompt, so write the prompt so that
   a person can follow it: what is being checked and what you want back. The summary, answer and
-  exit codes are the same, so read them as usual. `--no-herdr` (or `CODEX_ASK_HERDR=0`) runs codex directly. Do not `hc kill` or `hc rm`
-  these terminals unless the user asks. `terminal tN ended without a result ... no codex process
-  of this call is left` means it was killed and the lock is free (check the workspace if codex
-  could edit files); `... NOT confirmed` - do not call the thread until the listed pids are gone.
+  exit codes are the same, so read them as usual. `--no-herdr` (or `CODEX_ASK_HERDR=0`) runs codex
+  directly. Do not `hc kill` or `hc rm` these terminals unless the user asks. `terminal tN ended
+  without a result ... no codex process of this call is left` means it was killed and the lock is
+  free (check the workspace if codex could edit files); `... NOT confirmed` - do not call the
+  thread until the listed pids are gone.
 - **When something is off** - `status` not ok, `session_id: UNKNOWN`, no summary at all, auth or
   model errors that do not go away on retry, or output that makes no sense - read
   `~/.claude/codex-cli/README.md`, sections "Failure modes" and "Timeouts"; full events and stderr
@@ -98,5 +101,6 @@ one `~/.codex/auth.json`: on a rate limit, pause and retry later instead of hamm
 ## Reasoning effort
 
 The default is `high` from `~/.codex/config.toml`. `--effort xhigh` only when the user explicitly
-asks for it for a specific review. Effort is set when the thread is created and is not changed on
-resume.
+asks for it for a specific review. Effort is set when the thread is created and the wrapper keeps
+it on resume. Two exceptions: the fallback `warning:` described under "Calls", and a thread whose
+log records no effort at all - it follows the config default on every call.

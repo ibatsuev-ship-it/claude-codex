@@ -17,6 +17,7 @@ removes it.
   If you use the Codex.app desktop application, the CLI is still needed separately, in PATH.
 - **Python 3.7+** for the wrapper, standard library only.
 - macOS or Linux.
+- **Herdr** is optional: inside it every call gets its own sub-terminal (README, "Inside Herdr").
 
 ## 1. Put the files in place
 
@@ -90,10 +91,11 @@ line, in the "Local overrides" list.
 
 ```bash
 TMP=$(mktemp -d); echo 'Reply with one word: ok' > "$TMP/p.txt"
-~/.claude/bin/codex-ask new --dir "$TMP" "$TMP/p.txt"
+~/.claude/bin/codex-ask new --title "codex-ask check" --dir "$TMP" "$TMP/p.txt"
 ```
 
-Expect `status: ok (exit 0)` and the answer `ok`. From then on it is enough to ask in the
+Expect `status: ok (exit 0)` and the answer `ok`. Inside Herdr the call also appears in the sidebar
+as a sub-terminal named `codex-codex-ask-check-<4 hex>`. From then on it is enough to ask in the
 conversation: "ask codex whether it agrees with this code".
 
 ## If something breaks

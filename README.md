@@ -66,7 +66,8 @@ codex-ask resume SESSION [--dir D] [--out P] [--title T] [--no-herdr] PROMPT
 2. For `resume`, takes the thread lock (`~/.cache/codex-ask/locks/<id>.lock`). If it is busy,
    exits 75 at once without starting codex. Then records where the thread log currently ends.
 3. Runs `codex exec --json` (or `codex exec resume --json`) with the prompt file on stdin; events
-   go to `events.jsonl`, stderr to `stderr.log`, the final answer to `answer.md`.
+   go to `events.jsonl`, stderr to `stderr.log`, the final answer to `answer.md`. Every call gets
+   `-c approval_policy="never"` (see "Sandbox").
 4. Forwards SIGTERM/SIGINT/SIGHUP to codex; if codex has not stopped within 10 seconds, sends
    SIGKILL to the whole process group. The thread lock on the codex side is released.
    codex runs its tool commands in their own process groups and does not stop them when it is
@@ -136,15 +137,30 @@ what the call is about without the parent session's context (user request, 2026-
 - **Header:** the title; who asked (the caller's terminal, its title and `where` label, from one
   `hc get`); new thread or the thread id and which call in it this is; model, effort and
   sandbox (for a resumed thread - the thread's own, from its rollout); directory; `out_dir`.
-- **Prompt:** the whole prompt file, wrapped (over 150 screen lines: the start and the end).
+- **Prompt:** the prompt file, wrapped; over 150 screen lines - its start and its end.
 - **Work:** each command when it starts and how it ended (`ok` or the exit code with the last
-  output lines), codex's messages in full, edits, searches, plan updates, errors. While codex
+  output lines), codex's messages (over 400 screen lines: the start and the end), edits,
+  searches, plan updates, errors. While codex
   works, the last line is redrawn every second: what it is doing now and for how long.
 - **Result:** the same summary the caller gets. The answer is not repeated when it is the last
-  message already on screen.
+  message and that message is on screen whole.
+- **Icon:** Herdr picks a terminal's icon from the program that runs in it, and here that is
+  Python (on macOS the process is named `Python`). To get the Codex icon, tell Herdr in
+  `~/.config/herdr-app/programs.json` that `Python` is an interpreter - then it looks at the
+  script's name - and that `codex-ask` is Codex (checked on macOS, 2026-12-12; ordinary Python
+  scripts keep the Python icon):
 
-All of this is the `Screen` class and is display only: an error in it turns the display off and
-the call goes on; the summary is then printed plainly. The worker does not report an agent
+  ```json
+  { "programs": { "codex": { "match": ["codex-ask"] } }, "interpreters": ["Python"] }
+  ```
+
+  Merge it into an existing file by hand; the skill does not edit Herdr's settings.
+
+All of this is the `Screen` class and is display only, and the caller's result never depends on
+it. An error while the screen is built or its header is drawn is skipped (after a header error
+the work log is still drawn); an error while events are drawn turns the display off, and the
+summary is then printed plainly if the terminal still takes output. In every case the call goes
+on. The worker does not report an agent
 status (OSC 7501): a terminal that does becomes an agent of its own in Herdr - counted in the
 Agents heading, shown on the rail, marked "done" when it finishes - which is noise for a helper
 whose result goes to its parent.
@@ -189,6 +205,14 @@ and tell the user that the primary model is broken. The fallback slug is the one
 there is none: report the refusal and stop - do not pick another model on your own. The fallback
 is never a default.
 
+`-c` is deprecated since codex 0.175 and accepts only a fixed list of legacy keys; any other key
+ends the call with `unknown configuration field`. The wrapper passes four keys this way -
+`approval_policy`, `model_reasoning_effort`, `sandbox_mode` and
+`sandbox_workspace_write.network_access` - and all four are accepted on 0.177.3 (checked
+2026-12-12). There is no dedicated flag for them on `codex exec resume`, so they stay on `-c`;
+if a later codex drops one, the call fails at once with that message and the wrapper needs a
+change.
+
 Profiles: in 0.155.1 `-p NAME` layers the file `$CODEX_HOME/NAME.config.toml`; the old
 `[profiles.*]` tables in `config.toml` are not what `-p` loads. The wrapper uses no profile.
 
@@ -200,7 +224,7 @@ conversation as an identical prefix; a new thread sends the project context agai
 thread. A cache hit is never guaranteed even on a shared thread, but there is no reason to lose it
 where it can be kept.
 
-## Sandbox (verified on 0.155.1)
+## Sandbox (verified on 0.155.1; the approval policy on 0.177.3)
 
 - `exec` never asks for approval. Anything the sandbox does not allow is refused immediately.
   Since codex 0.174 `exec` takes the approval policy from the config or the thread instead of
@@ -233,6 +257,9 @@ where it can be kept.
 | `already has an active writer` | a bare `codex exec resume` hit a thread that is in use | same as `BUSY`; go through the wrapper |
 | `'<model>' is not supported when using Codex with a ChatGPT account` | wrong slug, or the plan's model list changed | check the slug; if still refused, the fallback procedure above |
 | `The '<model>' model requires a newer version of Codex` | the CLI is older than the model | update codex |
+| a newly released model is `not supported` and is missing from `~/.codex/models_cache.json` | the CLI is older than the model: the server lists models per client version (`gpt-6.3-astra` appeared only with 0.177.3) | update codex - when no codex call is running (`pgrep -fl 'codex exec'`) - then probe the model again |
+| `unknown configuration field ... for -c/--config` | this codex no longer accepts one of the wrapper's `-c` keys | see "The model is explicit"; the wrapper must pass that setting another way |
+| `WARNING: This thread is configured to ask a human for approval` in `stderr.log` | the thread was created or continued without `approval_policy="never"` (a bare `codex exec`, or a wrapper older than 2026-12-12) | harmless for a read-only review; the current wrapper sets the policy on every call |
 | `Your access token could not be refreshed…` | auth expired | retry once, then `codex login` (from one session only) |
 | `session_id: UNKNOWN`, exit 1 | the event stream did not confirm the thread | look at `events.jsonl` in `out_dir` |
 | `compactions: unknown` | the thread log was not found | check `CODEX_HOME` and permissions; the thread may still be alive |
@@ -265,6 +292,8 @@ terminal name that belongs to another terminal (never killed), a terminal Herdr 
 late worker), a killed worker with a working and a broken `ps`, a worker that never starts, a
 refused and a hanging `hc run`, BUSY without a terminal, a signal during launch. Each check asserts
 the exit code, how many times codex ran, leftover control directories and the key output line.
+The fakes do not cover what the sub-terminal shows (the `Screen` class): check that with a real
+call inside Herdr and `hc read tN`.
 Run it after any change to the wrapper (`KEEP=1` keeps the temp directory); it does not replace
 the smoke test with the real codex, nor a live `hc kill` test in Herdr.
 

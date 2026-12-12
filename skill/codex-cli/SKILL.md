@@ -144,6 +144,13 @@ retry. Decide only by the answers and by `... is not supported ...`:
 - `... is not supported when using Codex with a ChatGPT account` for both -> show the slugs from
   `$CH/models_cache.json` (field `slug`) and **ask** which ones to use.
 - `The '<model>' model requires a newer version of Codex` -> old codex, propose an update.
+- A newly released primary is `not supported` and its slug is not in `$CH/models_cache.json` ->
+  most likely the CLI is older than the model (the server lists models per client version; that
+  is how `gpt-6.3-astra` behaved on 0.169.1). Compare `codex --version` with
+  `npm view @openai/codex version`, propose the update and wait for consent. Right before
+  installing, run `pgrep -fl 'codex exec'` and stop if anything is listed: other Claude sessions
+  may have calls running. After the update repeat this step, then run the fake tests and the
+  smoke test (step 8) - a new codex can change what `exec` accepts.
 
 `$CH/config.toml` must contain `model = "<MODEL>"` and `model_reasoning_effort = "high"` (example:
 `$PKG/files/codex-config.example.toml`; do not copy it over the whole file). Before changing the
@@ -291,7 +298,8 @@ Expected: both calls `status: ok (exit 0)`, the same `session_id` in both, the a
 and `4242`. Then the model, the wrapper and thread continuation all work.
 
 Inside Herdr (`HC_TERMINAL_SOCKET` set) both calls print `herdr: codex runs in terminal tN` and
-run in sub-terminals of this session. Then also run the second call once with `--no-herdr` (a
+run in sub-terminals of this session, named `codex-<title or first prompt line>-<4 hex>`. Look at
+one with `hc read tN`: it must show the header, the prompt, the work and the result. Then also run the second call once with `--no-herdr` (a
 third prompt is not needed: ask for the number again) to check the direct path, and remove the
 finished smoke-test terminals with `hc rm tN`.
 
@@ -315,6 +323,8 @@ Details: `$PKG/README.md`, section "Failure modes". In short:
 | `status: FAILED (exit 75)`, `BUSY` | the thread is in use by another call | wait; do not start a second one |
 | `... is not supported when using Codex with a ChatGPT account` | wrong slug | step 4 |
 | `... requires a newer version of Codex` | the CLI is older than the model | update codex |
+| a new model is `not supported` and absent from `models_cache.json` | the CLI is older than the model | step 4: update codex when no call is running |
+| `unknown configuration field ... for -c/--config` | codex dropped a `-c` key the wrapper uses | `$PKG/README.md`, "The model is explicit" |
 | `Your access token could not be refreshed` | auth expired | retry once, then `! codex login` |
 | `session_id: UNKNOWN`, exit 1 | the event stream did not confirm the thread | look at `events.jsonl` in `out_dir` |
 | `compactions: unknown` | the thread log was not found | check `CODEX_HOME` and permissions |

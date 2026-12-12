@@ -14,8 +14,8 @@ not complete.
 
 Inside Herdr (HC_TERMINAL_SOCKET set, `hc` in PATH) the call runs in a Herdr
 sub-terminal of the calling agent (`hc run --bg --no-notify`), named after
-`--title`, which shows what was asked (the whole prompt), what codex is doing
-and what it answered, and can be peeked at or killed from the sidebar; this
+`--title`, which shows what was asked (the prompt), what codex is doing and
+what it answered, and can be peeked at or killed from the sidebar; this
 process waits for it and prints the same summary. Killing that terminal stops
 codex with it. `--no-herdr` or CODEX_ASK_HERDR=0 runs codex directly, as in a
 plain terminal. If the sub-terminal cannot be started, the call runs directly.
@@ -516,9 +516,11 @@ class Screen:
             elif it == "agent_message":
                 final = item.get("phase") == "final_answer"
                 self.out(f"{self.stamp()} " + self.paint("green bold", "codex answers:" if final else "codex:"))
+                rows = self.wrap(item.get("text"))
                 for row in self.wrap(item.get("text"), limit=400):
                     self.out(row)
-                self.last_message = str(item.get("text") or "")
+                # only a message shown whole may stand in for the answer in the result block
+                self.last_message = str(item.get("text") or "") if len(rows) <= 400 else ""
             elif it == "reasoning":
                 self.out(f"{self.stamp()} " + self.paint("dim", "(thinking)"))
                 for row in self.wrap(item.get("text"), limit=8):
@@ -1276,11 +1278,14 @@ def herdr_worker(ctl_arg: str) -> int:
         LOCK_DIR = Path(job["lock_dir"])
         write_private(ctl / "worker", f"{os.getpid()}\n{proc_start(os.getpid()) or '?'}")
         out = Path(job["out"])
-        screen = Screen(out / "events.jsonl")
         try:
+            screen = Screen(out / "events.jsonl")
             screen.header(job, shutil.which("hc"))
-        except Exception:  # noqa: BLE001 - display only
-            say(f"codex-ask: {job.get('title') or job['prompt']}")
+        except Exception:  # noqa: BLE001 - display only: the call runs whatever the terminal does
+            try:
+                say(f"codex-ask: {job.get('title') or job['prompt']}")
+            except Exception:  # noqa: BLE001
+                pass
         rc, lines = run_codex(job, in_terminal=True, progress=screen)
     except Exception:  # noqa: BLE001 - report instead of leaving the caller without a result
         rc = 1
@@ -1295,10 +1300,13 @@ def herdr_worker(ctl_arg: str) -> int:
             raise RuntimeError("no screen")
         screen.result(rc, lines, Path(job["out"]) / "answer.md")
     except Exception:  # noqa: BLE001 - the plain summary instead
-        say()
-        say("-" * 40)
-        for l in lines:
-            say(l)
+        try:
+            say()
+            say("-" * 40)
+            for l in lines:
+                say(l)
+        except Exception:  # noqa: BLE001 - a broken terminal; the caller has the result file
+            pass
     return rc
 
 
