@@ -315,7 +315,8 @@ rule - **one thread per task flow**.
 
 ## If it breaks
 
-Details: `$PKG/README.md`, section "Failure modes". In short:
+Details: `$PKG/README.md`, section "Failure modes"; how the wrapper is built and what was
+verified on which version: `$PKG/INTERNALS.md` (read it before changing the wrapper). In short:
 
 | Symptom | Cause | What to do |
 |---|---|---|

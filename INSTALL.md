@@ -1,7 +1,8 @@
 # Connecting codex to Claude Code - installation
 
 The package sets up a link in which Claude Code can ask codex while it works: "does codex agree?".
-How it is built is in `README.md`. This file is installation only.
+How it works and what to do when a call fails is in `README.md`; the design details are in
+`INTERNALS.md`. This file is installation only.
 
 Two steps: put the files in place, then tell Claude "set up codex" - it does the rest itself and
 shows what it changes. If the earlier `codex-mcp-integration` package was installed, the same step
@@ -48,7 +49,7 @@ cp -r skill/codex-cli ~/.claude/skills/codex-cli
 mkdir -p ~/.claude/codex-cli
 cp -r files     ~/.claude/codex-cli/files
 cp -r tests     ~/.claude/codex-cli/tests
-cp    README.md ~/.claude/codex-cli/
+cp    README.md INTERNALS.md ~/.claude/codex-cli/
 ```
 
 ## 2. Restart Claude Code
@@ -94,9 +95,17 @@ TMP=$(mktemp -d); echo 'Reply with one word: ok' > "$TMP/p.txt"
 ~/.claude/bin/codex-ask new --title "codex-ask check" --dir "$TMP" "$TMP/p.txt"
 ```
 
-Expect `status: ok (exit 0)` and the answer `ok`. Inside Herdr the call also appears in the sidebar
-as a sub-terminal named `codex-codex-ask-check-<4 hex>`. From then on it is enough to ask in the
-conversation: "ask codex whether it agrees with this code".
+Expect `status: ok (exit 0)` and the answer `ok`. From then on it is enough to ask in the
+conversation: "ask codex whether it agrees with this code". Inside Herdr the call also appears in
+the sidebar as a sub-terminal named `codex-codex-ask-check-<4 hex>`.
+
+Optional, for Herdr: the wrapper is a Python script, so its sub-terminals show the Python icon.
+For the Codex icon, merge this into `~/.config/herdr-app/programs.json` by hand (the skill does
+not edit Herdr's settings; checked on macOS):
+
+```json
+{ "programs": { "codex": { "match": ["codex-ask"] } }, "interpreters": ["Python"] }
+```
 
 ## If something breaks
 
@@ -107,7 +116,8 @@ section "Failure modes".
 
 ```
 INSTALL.md                          this file
-README.md                           how the link is built, failure modes
+README.md                           how the link works, failure modes
+INTERNALS.md                        design details and verified facts, for changing the wrapper
 skill/codex-cli/SKILL.md            the "set up codex" skill - install, migrate, repair
 files/bin/codex-ask                 the codex wrapper
 files/CLAUDE.codex.md               the rules, installed as ~/.claude/codex-rules.md
