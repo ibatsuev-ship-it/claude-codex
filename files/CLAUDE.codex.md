@@ -10,12 +10,16 @@ downgrade codex: older builds reject current models.
 
 Write the prompt to a file first.
 
-- **New thread:** `~/.claude/bin/codex-ask new --dir <project dir> <prompt file>`.
+- **New thread:** `~/.claude/bin/codex-ask new --title "<what is asked>" --dir <project dir> <prompt file>`.
   Defaults: `--model <MODEL>` (built into the wrapper) and `--sandbox read-only`. Options:
   `--effort xhigh` (only when the user asks), `--sandbox workspace-write` (only when codex must
   edit files and the user agreed), `--network` (only with workspace-write), `--out <dir>`.
-- **Continue a thread:** `~/.claude/bin/codex-ask resume <session_id> --dir <same dir> <prompt file>`.
+- **Continue a thread:** `~/.claude/bin/codex-ask resume <session_id> --title "..." --dir <same dir> <prompt file>`.
   Model, sandbox and effort stay as the thread was created; do not try to override them.
+- **`--title` on every call, new and resume:** 3-8 words a person understands without context -
+  the task and the round ("Billing retry fix - review, round 2"), in the language you use with the
+  user. It names the Herdr sub-terminal and heads its screen; without it the prompt's first line
+  is used.
 - The wrapper prints `out_dir` first, then the summary, then the answer. Read the summary before
   trusting the answer:
   - `session_id`, `status` - a failed call's answer is marked as possibly incomplete.
@@ -29,8 +33,9 @@ Write the prompt to a file first.
   - `warning:` / `error:` lines.
 - **Inside Herdr** (`HC_TERMINAL_SOCKET` set) the wrapper runs codex in a Herdr sub-terminal under
   this session and prints `herdr: codex runs in terminal tN` after `out_dir`; the user can peek at
-  it or kill it from the sidebar. The summary, answer and exit codes are the same, so read them as
-  usual. `--no-herdr` (or `CODEX_ASK_HERDR=0`) runs codex directly. Do not `hc kill` or `hc rm`
+  it or kill it from the sidebar. Its screen shows the whole prompt, so write the prompt so that
+  a person can follow it: what is being checked and what you want back. The summary, answer and
+  exit codes are the same, so read them as usual. `--no-herdr` (or `CODEX_ASK_HERDR=0`) runs codex directly. Do not `hc kill` or `hc rm`
   these terminals unless the user asks. `terminal tN ended without a result ... no codex process
   of this call is left` means it was killed and the lock is free (check the workspace if codex
   could edit files); `... NOT confirmed` - do not call the thread until the listed pids are gone.

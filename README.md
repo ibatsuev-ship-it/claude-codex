@@ -57,8 +57,8 @@ thread id and checks only its own part of the log.
 ## What codex-ask does
 
 ```
-codex-ask new    [--dir D] [--sandbox read-only|workspace-write|danger-full-access] [--network] [--effort E] [--model M] [--out P] [--no-herdr] PROMPT
-codex-ask resume SESSION [--dir D] [--out P] [--no-herdr] PROMPT
+codex-ask new    [--dir D] [--sandbox read-only|workspace-write|danger-full-access] [--network] [--effort E] [--model M] [--out P] [--title T] [--no-herdr] PROMPT
+codex-ask resume SESSION [--dir D] [--out P] [--title T] [--no-herdr] PROMPT
 ```
 
 1. Creates a fresh directory per call (`codex-<time>-<pid>-<random suffix>`) and prints its path
@@ -103,16 +103,16 @@ nor `CODEX_ASK_HERDR=0` is given), the call runs in a Herdr sub-terminal of the 
    directory and the caller's environment. A Herdr terminal gets the Herdr core's environment,
    not the caller's (PATH, CODEX_HOME and the rest would be wrong). The directory is removed when
    the call has ended.
-3. `hc run --bg --json --no-notify --name codex-<caller pid>-<6 hex> --cwd <dir> -- python3 -I codex-ask
+3. `hc run --bg --json --no-notify --name codex-<title slug>-<4 hex> --cwd <dir> -- python3 -I codex-ask
    __herdr-worker <control dir>` starts the worker. The worker takes the job with an atomic
    rename and deletes it after reading; the wrapper can withdraw a job no worker has taken with
    an unlink. Exactly one of them succeeds, so a call never runs twice. `--no-notify`: Herdr does not type notes into the
    agent's input. No `--rm`: the finished terminal stays for inspection (`hc rm tN` removes it).
    No `--outlive-parent`: it ends when the Claude session's terminal ends.
 4. The worker runs the same call as above, but keeps codex in its own process group (no new
-   session), prints readable progress (commands, codex messages, errors, usage) from
-   `events.jsonl`, records its pid and start time, and at the end writes `result.json`
-   atomically to the control directory and prints the summary.
+   session), draws the screen described below from `events.jsonl`, records its pid and start
+   time, and at the end writes `result.json` atomically to the control directory and prints the
+   summary.
 5. The wrapper prints `herdr: codex runs in terminal tN (...)`, polls `result.json` and
    `hc get tN` every 2 s, and prints the worker's summary and answer. A signal to the wrapper
    kills the terminal (`hc kill`; if Herdr does not answer, SIGTERM to the worker after checking
@@ -123,6 +123,31 @@ nor `CODEX_ASK_HERDR=0` is given), the call runs in a Herdr sub-terminal of the 
    without a result (...); no codex process of this call is left and the thread lock is free`.
    Otherwise, or when Herdr could not be observed: `... the end of the call is NOT confirmed`
    with the pids - do not call the thread again until they are gone.
+
+### What the person sees
+
+The sidebar lists a sub-terminal by its name, and a click opens its screen, so both must say
+what the call is about without the parent session's context (user request, 2026-12-12):
+
+- **Name:** `codex-<slug>-<4 hex>`, the slug made from `--title` (Russian is transliterated),
+  else from the prompt's first line. Herdr allows 1-32 of `a-z 0-9 - _`. The 4 hex digits come
+  from `out_dir`; if a live terminal already has the name, `hc run` refuses and the call runs
+  directly with a warning. The title also goes to the terminal title (OSC 2).
+- **Header:** the title; who asked (the caller's terminal, its title and `where` label, from one
+  `hc get`); new thread or the thread id and which call in it this is; model, effort and
+  sandbox (for a resumed thread - the thread's own, from its rollout); directory; `out_dir`.
+- **Prompt:** the whole prompt file, wrapped (over 150 screen lines: the start and the end).
+- **Work:** each command when it starts and how it ended (`ok` or the exit code with the last
+  output lines), codex's messages in full, edits, searches, plan updates, errors. While codex
+  works, the last line is redrawn every second: what it is doing now and for how long.
+- **Result:** the same summary the caller gets. The answer is not repeated when it is the last
+  message already on screen.
+
+All of this is the `Screen` class and is display only: an error in it turns the display off and
+the call goes on; the summary is then printed plainly. The worker does not report an agent
+status (OSC 7501): a terminal that does becomes an agent of its own in Herdr - counted in the
+Agents heading, shown on the rail, marked "done" when it finishes - which is noise for a helper
+whose result goes to its parent.
 
 Verified on hc 0.1.23: `hc kill` sends SIGHUP, then SIGTERM after about 0.5 s and SIGKILL after
 about 1 s, to the terminal's whole process group; a process in another session survives it. A
@@ -148,8 +173,8 @@ with replacement characters, never as a crash.
 ### 1. The model is explicit
 
 The model is pinned in `~/.codex/config.toml` and built into the wrapper (`DEFAULT_MODEL`). The
-identifier is the **slug** from `~/.codex/models_cache.json`, not the display name: "GPT-6.2-Astra"
-is `gpt-6.2-astra`. On `resume` the caller cannot set a model, sandbox or effort: the thread
+identifier is the **slug** from `~/.codex/models_cache.json`, not the display name: "GPT-6.3-Astra"
+is `gpt-6.3-astra`. On `resume` the caller cannot set a model, sandbox or effort: the thread
 stays on the ones it was created with. codex itself kept them on 0.155.1, but on 0.169.1 a bare
 `codex exec resume` applies the `config.toml` defaults instead (verified 2026-11-18), so the wrapper
 reads the thread's first `turn_context` from its rollout and passes the model (`-m`), sandbox
@@ -178,6 +203,9 @@ where it can be kept.
 ## Sandbox (verified on 0.155.1)
 
 - `exec` never asks for approval. Anything the sandbox does not allow is refused immediately.
+  Since codex 0.174 `exec` takes the approval policy from the config or the thread instead of
+  forcing `never`, so the wrapper passes `-c approval_policy="never"` on every call (verified on
+  0.177.3: without it the thread gets `on-request` and each call prints a warning to stderr).
   The "waiting for permission" hangs seen under MCP do not happen on the CLI.
 - `read-only` (the wrapper default): agent commands cannot write anywhere, project included, and
   have no network (DNS does not resolve).

@@ -13,8 +13,9 @@ summary and the answer. Exit status: codex's own; 75 when the thread is busy;
 not complete.
 
 Inside Herdr (HC_TERMINAL_SOCKET set, `hc` in PATH) the call runs in a Herdr
-sub-terminal of the calling agent (`hc run --bg --no-notify`), which shows
-readable progress and can be peeked at or killed from the sidebar; this
+sub-terminal of the calling agent (`hc run --bg --no-notify`), named after
+`--title`, which shows what was asked (the whole prompt), what codex is doing
+and what it answered, and can be peeked at or killed from the sidebar; this
 process waits for it and prints the same summary. Killing that terminal stops
 codex with it. `--no-herdr` or CODEX_ASK_HERDR=0 runs codex directly, as in a
 plain terminal. If the sub-terminal cannot be started, the call runs directly.
@@ -37,12 +38,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import textwrap
 import time
 import traceback
 from datetime import datetime
 from pathlib import Path
 
-DEFAULT_MODEL = "gpt-6.2-astra"  # set by the installer; see the codex rules in ~/.claude/CLAUDE.md
+DEFAULT_MODEL = "gpt-6.3-astra"  # set by the installer; see the codex rules in ~/.claude/CLAUDE.md
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 EXIT_BUSY = 75
@@ -244,11 +246,45 @@ def busy_lines(session_id: str) -> list[str]:
             BUSY_LINE.format("another codex-ask call")]
 
 
-# ---------------------------------------------------------------- progress
+# ---------------------------------------------------------------- screen
+
+_TRANSLIT = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh", "з": "z", "и": "i",
+    "й": "i", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t",
+    "у": "u", "ф": "f", "х": "h", "ц": "c", "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "", "ы": "y", "ь": "",
+    "э": "e", "ю": "yu", "я": "ya",
+}
+
 
 def _one_line(text: object, limit: int) -> str:
     s = " ".join(str(text or "").split())
     return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def call_title(given: str | None, prompt: Path) -> str:
+    """What this call is about, for people: --title, else the prompt's first line."""
+    title = _one_line(given, 100)
+    if title:
+        return title
+    try:
+        with prompt.open("r", encoding="utf-8", errors="replace") as fh:
+            for _ in range(50):
+                line = fh.readline()
+                if not line:
+                    break
+                line = _one_line(line.strip().lstrip("#>*-").strip(), 100)
+                if line:
+                    return line
+    except OSError:
+        pass
+    return ""
+
+
+def terminal_name(title: str, suffix: str) -> str:
+    """A Herdr terminal name (1-32 of a-z 0-9 - _) that says what the call is about."""
+    text = "".join(_TRANSLIT.get(ch, ch) for ch in title.lower())
+    slug = re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:20].strip("-")
+    return f"codex-{slug}-{suffix}" if slug else f"codex-{suffix}"
 
 
 def _shell_command(cmd: object) -> str:
@@ -261,15 +297,160 @@ def _shell_command(cmd: object) -> str:
     return s
 
 
-class Progress:
-    """Prints codex's JSON events as short readable lines while it runs. Only
-    a display: any failure here turns it off and leaves the call alone."""
+def _span(seconds: float) -> str:
+    s = int(seconds)
+    return f"{s}s" if s < 60 else f"{s // 60}m {s % 60:02d}s" if s < 3600 else f"{s // 3600}h {s % 3600 // 60:02d}m"
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
+
+class Screen:
+    """What a person sees in the Herdr sub-terminal: what was asked, what
+    codex is doing now, what it answered. Only a display: any failure here
+    turns it off and leaves the call alone."""
+
+    COLORS = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33", "cyan": "36"}
+
+    def __init__(self, events: Path) -> None:
+        self.path = events
         self.fh = None
         self.buf = b""
         self.on = True
+        self.live = False          # a terminal: colors and a status line redrawn in place
+        self.width = 100
+        self.status_up = False     # the status line is on screen
+        self.started = time.monotonic()
+        self.doing = "starting codex"
+        self.since = self.started
+        self.last_tick = 0.0
+        self.commands: dict[str, float] = {}  # item id -> when it started
+        self.last_message = ""     # the last codex message printed in full
+        try:
+            self.live = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
+            self.width = max(40, min(shutil.get_terminal_size((100, 40)).columns, 100))
+        except (OSError, ValueError):
+            pass
+
+    # -- output
+
+    def paint(self, style: str, text: str) -> str:
+        if not self.live or "NO_COLOR" in os.environ:
+            return text
+        codes = ";".join(self.COLORS[s] for s in style.split())
+        return f"\x1b[{codes}m{text}\x1b[0m"
+
+    def clear_status(self) -> None:
+        if self.status_up:
+            sys.stdout.write("\r\x1b[2K")
+            self.status_up = False
+
+    def out(self, line: str = "") -> None:
+        self.clear_status()
+        print(line, flush=True)
+
+    def rule(self, label: str) -> None:
+        self.out(self.paint("bold", f"── {label} " + "─" * max(3, self.width - len(label) - 4)))
+
+    def wrap(self, text: object, indent: str = "  ", limit: int = 0) -> list[str]:
+        """Text as lines no wider than the screen, each paragraph line kept; with
+        a limit, a longer text keeps its start and end around a note."""
+        rows: list[str] = []
+        for raw in str(text or "").expandtabs(4).splitlines():
+            lead = raw[: len(raw) - len(raw.lstrip())][:24]
+            rows.extend(textwrap.wrap(raw, self.width - len(indent), subsequent_indent=lead,
+                                      break_long_words=True, break_on_hyphens=False) or [""])
+        if limit and len(rows) > limit:
+            tail = max(3, limit // 6)
+            rows = rows[: limit - tail] + [f"… {len(rows) - limit} more lines …"] + rows[-tail:]
+        return [indent + r for r in rows]
+
+    def stamp(self) -> str:
+        return self.paint("dim", time.strftime("%H:%M:%S"))
+
+    def set_doing(self, what: str) -> None:
+        self.doing = what
+        self.since = time.monotonic()
+
+    def tick(self) -> None:
+        """Redraws the one-line "what it is doing now" at the bottom."""
+        now = time.monotonic()
+        if not (self.on and self.live and self.doing) or now - self.last_tick < 1:
+            return
+        self.last_tick = now
+        text = f"… {self.doing} {_span(now - self.since)} · total {_span(now - self.started)}"
+        sys.stdout.write("\r\x1b[2K" + self.paint("yellow", text[: self.width - 1]))
+        sys.stdout.flush()
+        self.status_up = True
+
+    def safely(self, fn, *args) -> None:
+        if not self.on:
+            return
+        try:
+            fn(*args)
+        except Exception:  # noqa: BLE001 - display only
+            self.on = False  # silently: writing to a broken terminal may fail again
+
+    # -- the header: what was asked
+
+    def header(self, job: dict, hc: str | None) -> None:
+        title = job.get("title") or "(no title)"
+        if self.live:
+            sys.stdout.write(f"\x1b]2;codex · {_one_line(title, 80)}\x07")
+        self.rule("codex · " + _one_line(title, self.width - 16))
+        rows: list[tuple[str, str]] = []
+        caller = (job.get("env") or {}).get("HC_TERMINAL_ID")
+        if caller:
+            who = caller
+            info = hc_json(hc, ["get", caller], timeout=5) if hc else None
+            if isinstance(info, dict):
+                labels = info.get("labels") if isinstance(info.get("labels"), dict) else {}
+                extra = [str(x) for x in (info.get("title"), labels.get("where")) if x]
+                who = " · ".join([caller] + extra)
+            rows.append(("asked by", who))
+        if job["session"]:
+            model, effort, sandbox, turn = "?", "?", "?", 0
+            try:
+                rollout = find_rollout(Path(job["home"]), job["session"])
+                ctx = thread_settings(rollout) if rollout else None
+                if ctx:
+                    model = ctx.get("model") or "?"
+                    effort = ctx.get("effort") or "default"
+                    policy = ctx.get("sandbox_policy") if isinstance(ctx.get("sandbox_policy"), dict) else {}
+                    sandbox = policy.get("type") or "?"
+                    if policy.get("network_access") is True:
+                        sandbox += " + network"
+                if rollout:
+                    with rollout.open("rb") as fh:
+                        turn = sum(1 for raw in fh if b'"type":"turn_context"' in raw[:200])
+            except OSError:
+                pass
+            rows.append(("thread", f"{job['session']} · continued" + (f", call {turn + 1}" if turn else "")))
+            rows.append(("model", f"{model} · effort {effort} · sandbox {sandbox}"))
+        else:
+            effort = job.get("effort")
+            if not effort:
+                try:
+                    m = re.search(r'(?m)^model_reasoning_effort\s*=\s*"([a-z]+)"',
+                                  (Path(job["home"]) / "config.toml").read_text(encoding="utf-8", errors="replace"))
+                    effort = m.group(1) if m else None
+                except OSError:
+                    effort = None
+            sandbox = job["sandbox"] + (" + network" if job.get("network") else "")
+            rows.append(("thread", "new"))
+            rows.append(("model", f"{job['model']} · effort {effort or 'default'} · sandbox {sandbox}"))
+        rows.append(("directory", job["run_dir"]))
+        rows.append(("files", job["out"]))
+        for key, value in rows:
+            self.out(f"{self.paint('dim', key.ljust(10))}{value}")
+        try:
+            text = Path(job["prompt"]).read_text(encoding="utf-8", errors="replace").strip()
+        except OSError as exc:
+            text = f"(could not read {job['prompt']}: {exc})"
+        count = len(text.splitlines())
+        self.rule(f"prompt · {count} line{'s' if count != 1 else ''} · {job['prompt']}")
+        for row in self.wrap(text, limit=150):
+            self.out(row)
+        self.rule("work")
+
+    # -- the work: codex's events as they come
 
     def poll(self) -> None:
         if not self.on:
@@ -284,51 +465,103 @@ class Progress:
             for raw in lines:
                 if raw.strip():
                     self.show(json.loads(raw))
+            self.tick()
         except Exception:  # noqa: BLE001 - display only
-            self.on = False  # silently: writing to a broken terminal may fail again
+            self.on = False
 
     def show(self, ev: dict) -> None:
         kind = ev.get("type")
         item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
         it = item.get("type")
-        line = None
+        key = str(item.get("id"))
         if kind == "thread.started":
-            line = f"thread {ev.get('thread_id')}"
+            self.out(f"{self.stamp()} thread {ev.get('thread_id')}")
         elif kind == "turn.started":
-            line = "turn started"
+            self.set_doing("thinking")
         elif kind == "turn.completed":
             u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
-            line = (f"turn completed (input {u.get('input_tokens')}, cached {u.get('cached_input_tokens')}, "
-                    f"output {u.get('output_tokens')})")
+            self.doing = ""
+            self.out(f"{self.stamp()} " + self.paint("dim", (
+                f"turn completed in {_span(time.monotonic() - self.started)} (input {u.get('input_tokens')}, "
+                f"cached {u.get('cached_input_tokens')}, output {u.get('output_tokens')})")))
         elif kind in ("turn.failed", "error"):
             err = ev.get("error") if isinstance(ev.get("error"), dict) else ev
-            line = "ERROR " + _one_line(err.get("message") if isinstance(err, dict) else err, 400)
-        elif kind == "item.started" and it == "command_execution":
-            line = "$ " + _one_line(_shell_command(item.get("command")), 300)
+            self.out(f"{self.stamp()} " + self.paint("red bold", "ERROR"))
+            for row in self.wrap(err.get("message") if isinstance(err, dict) else err, limit=12):
+                self.out(self.paint("red", row))
+        elif kind == "item.started":
+            if it == "command_execution":
+                rows = self.wrap(_shell_command(item.get("command")), indent="", limit=8) or [""]
+                self.out(f"{self.stamp()} " + self.paint("cyan", "$ " + rows[0]))
+                for row in rows[1:]:
+                    self.out(self.paint("cyan", "           " + row))
+                self.commands[key] = time.monotonic()
+                self.set_doing("running " + _one_line(rows[0], 50))
+            elif it:
+                self.set_doing(str(it).replace("_", " "))
         elif kind == "item.completed":
             if it == "command_execution":
+                took = time.monotonic() - self.commands.pop(key, time.monotonic())
+                output = [l for l in str(item.get("aggregated_output") or "").splitlines() if l.strip()]
                 code = item.get("exit_code")
-                line = f"  exit {code}" if code not in (0, None) else None
+                note = f"{len(output)} line{'s' if len(output) != 1 else ''} of output"
+                if took >= 2:
+                    note += f", {_span(took)}"
+                if code in (0, None):
+                    self.out(self.paint("dim", f"           ok ({note})"))
+                else:
+                    self.out(self.paint("red", f"           exit {code} ({note})"))
+                    for l in output[-4:]:
+                        self.out(self.paint("dim", "           | " + _one_line(l, self.width - 14)))
             elif it == "agent_message":
-                line = "codex: " + _one_line(item.get("text"), 600)
+                final = item.get("phase") == "final_answer"
+                self.out(f"{self.stamp()} " + self.paint("green bold", "codex answers:" if final else "codex:"))
+                for row in self.wrap(item.get("text"), limit=400):
+                    self.out(row)
+                self.last_message = str(item.get("text") or "")
             elif it == "reasoning":
-                line = "(thinking) " + _one_line(item.get("text"), 200)
+                self.out(f"{self.stamp()} " + self.paint("dim", "(thinking)"))
+                for row in self.wrap(item.get("text"), limit=8):
+                    self.out(self.paint("dim", row))
             elif it == "file_change":
                 ch = item.get("changes") if isinstance(item.get("changes"), list) else []
-                paths = ", ".join(str(c.get("path")) for c in ch if isinstance(c, dict))
-                line = "edit: " + _one_line(paths or item, 300)
+                paths = ", ".join(f"{c.get('path')} ({c.get('kind')})" if c.get("kind") else str(c.get("path"))
+                                  for c in ch if isinstance(c, dict))
+                self.out(f"{self.stamp()} " + self.paint("yellow", "edit: " + _one_line(paths or item, 300)))
             elif it == "mcp_tool_call":
-                line = f"tool: {item.get('server')}.{item.get('tool')}"
+                self.out(f"{self.stamp()} tool: {item.get('server')}.{item.get('tool')}")
             elif it == "web_search":
-                line = "search: " + _one_line(item.get("query"), 200)
+                self.out(f"{self.stamp()} search: " + _one_line(item.get("query"), 200))
             elif it == "todo_list":
-                line = "plan updated"
+                self.out(f"{self.stamp()} plan:")
+                steps = item.get("items") if isinstance(item.get("items"), list) else []
+                for step in steps[:20]:
+                    if isinstance(step, dict):
+                        self.out(f"  [{'x' if step.get('completed') else ' '}] " + _one_line(step.get("text"), self.width - 8))
             elif it == "error":
-                line = "ERROR " + _one_line(item.get("message"), 400)
+                self.out(f"{self.stamp()} " + self.paint("red", "ERROR " + _one_line(item.get("message"), 400)))
             elif it:
-                line = it
-        if line:
-            say(f"{time.strftime('%H:%M:%S')} {line}")
+                self.out(f"{self.stamp()} {it}")
+            self.set_doing("thinking")
+
+    # -- the end: the summary the caller also gets
+
+    def result(self, rc: int, lines: list[str], answer: Path) -> None:
+        self.doing = ""
+        self.rule("result")
+        shown = list(lines)
+        heads = [i for i, l in enumerate(shown) if l.startswith("----- answer")]
+        if heads and rc == 0 and self.last_message.strip() and \
+                "\n".join(shown[heads[0] + 1:]).strip() == self.last_message.strip():
+            shown = shown[: heads[0]] + [f"answer: the last codex message above; also in {answer}"]
+        for l in shown:
+            if l.startswith("status:"):
+                l = self.paint("green bold" if rc == 0 else "red bold", l)
+            elif l.startswith(("error:", "interrupted:", "BUSY", "COMPACTED")):
+                l = self.paint("red", l)
+            elif l.startswith("warning:"):
+                l = self.paint("yellow", l)
+            self.out(l)
 
 
 # ---------------------------------------------------------------- process tree
@@ -401,7 +634,8 @@ class Tree:
 
 # ---------------------------------------------------------------- the call
 
-def run_codex(job: dict, in_terminal: bool, stop: list[int] | None = None) -> tuple[int, list[str]]:
+def run_codex(job: dict, in_terminal: bool, stop: list[int] | None = None,
+              progress: Screen | None = None) -> tuple[int, list[str]]:
     """Run codex once and return (exit status, report lines after out_dir).
 
     in_terminal: running as the Herdr worker. codex then stays in this
@@ -440,7 +674,9 @@ def run_codex(job: dict, in_terminal: bool, stop: list[int] | None = None) -> tu
     cmd = ["codex", "exec"]
     if session_arg:
         cmd += ["resume"]
-    cmd += ["--json", "--skip-git-repo-check", "-o", str(answer)]
+    # codex 0.174+ no longer forces this for exec: without it a thread asks a
+    # human for approval, and exec rejects every such request with a warning.
+    cmd += ["--json", "--skip-git-repo-check", "-o", str(answer), "-c", 'approval_policy="never"']
     if not session_arg:
         cmd += ["--model", job["model"], "--sandbox", job["sandbox"], "-C", str(run_dir)]
         if job["network"]:
@@ -482,7 +718,6 @@ def run_codex(job: dict, in_terminal: bool, stop: list[int] | None = None) -> tu
                             f"interrupted: codex-ask received signal {stop_signal[0]} before codex started; "
                             "nothing ran"])
 
-    progress = Progress(events) if in_terminal else None
     files = []
     try:
         try:
@@ -776,7 +1011,7 @@ def via_herdr(hc: str, job: dict, stop: list[int]) -> tuple[int, list[str]] | No
     out = Path(job["out"])
     expected = job["session"]
     ctl = RUNS_DIR / out.name
-    name = "codex-" + "-".join(out.name.rsplit("-", 2)[-2:])  # caller pid + random suffix
+    name = terminal_name(job.get("title") or "", out.name.rsplit("-", 1)[-1][:4])  # what it is about + random
 
     created = False
     try:
@@ -1022,6 +1257,8 @@ def herdr_worker(ctl_arg: str) -> int:
     global LOCK_DIR
     ctl = Path(ctl_arg)
     taken = ctl / "job.taken"
+    screen: Screen | None = None
+    job: dict = {}
     try:
         os.rename(ctl / "job.json", taken)  # atomic: either this worker or the caller owns the call
     except OSError:
@@ -1039,18 +1276,12 @@ def herdr_worker(ctl_arg: str) -> int:
         LOCK_DIR = Path(job["lock_dir"])
         write_private(ctl / "worker", f"{os.getpid()}\n{proc_start(os.getpid()) or '?'}")
         out = Path(job["out"])
-        what = f"resume {job['session']}" if job["session"] else f"new thread ({job['model']}, {job['sandbox']})"
-        say(f"codex-ask: {what}")
-        say(f"dir: {job['run_dir']}")
-        say(f"out_dir: {out}")
+        screen = Screen(out / "events.jsonl")
         try:
-            head = Path(job["prompt"]).read_text(encoding="utf-8", errors="replace").strip().splitlines()
-        except OSError:
-            head = []
-        if head:
-            say("prompt: " + _one_line(" ".join(head[:6]), 300))
-        say("-" * 40)
-        rc, lines = run_codex(job, in_terminal=True)
+            screen.header(job, shutil.which("hc"))
+        except Exception:  # noqa: BLE001 - display only
+            say(f"codex-ask: {job.get('title') or job['prompt']}")
+        rc, lines = run_codex(job, in_terminal=True, progress=screen)
     except Exception:  # noqa: BLE001 - report instead of leaving the caller without a result
         rc = 1
         lines = ["session_id: UNKNOWN", "status: FAILED (exit 1)", "error: codex-ask worker crashed:"]
@@ -1059,9 +1290,15 @@ def herdr_worker(ctl_arg: str) -> int:
         write_private(ctl / "result.json", json.dumps({"rc": rc, "lines": lines}))
     except OSError as exc:
         say(f"error: could not write the result: {exc}")
-    say("-" * 40)
-    for l in lines:
-        say(l)
+    try:
+        if screen is None or not screen.on:
+            raise RuntimeError("no screen")
+        screen.result(rc, lines, Path(job["out"]) / "answer.md")
+    except Exception:  # noqa: BLE001 - the plain summary instead
+        say()
+        say("-" * 40)
+        for l in lines:
+            say(l)
     return rc
 
 
@@ -1081,6 +1318,8 @@ def main() -> int:
         p.add_argument("prompt_file")
         p.add_argument("--dir", default=".", help="directory codex runs in (default: current)")
         p.add_argument("--out", help="parent for the per-call output dir (default: the prompt's dir)")
+        p.add_argument("--title", help="what this call is about, in a few words: names the Herdr "
+                                       "sub-terminal and heads its screen (default: the prompt's first line)")
         p.add_argument("--no-herdr", action="store_true",
                        help="run codex directly even inside Herdr (also: CODEX_ASK_HERDR=0)")
         if name == "new":
@@ -1118,6 +1357,7 @@ def main() -> int:
         "session": session_arg, "prompt": str(prompt), "run_dir": str(run_dir), "home": str(home),
         "out": str(out), "model": getattr(a, "model", None), "sandbox": getattr(a, "sandbox", None),
         "network": bool(getattr(a, "network", False)), "effort": getattr(a, "effort", None),
+        "title": call_title(a.title, prompt),
     }
 
     stop = [0]  # one stop flag for the whole call, whichever way it runs
