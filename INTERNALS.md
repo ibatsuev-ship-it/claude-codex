@@ -192,11 +192,3 @@ the smoke test with the real codex, nor a live `hc kill` test in Herdr.
 - A full `~/.codex/config.toml` - it holds personal `projects` with trust levels and paths to
   application bundles. The package ships only an example.
 - codex plugins - unrelated to the Claude Code integration.
-
-## Distribution archive
-
-Built from the committed state, without working files or `.DS_Store`:
-
-```bash
-git archive --prefix=codex-cli-integration/ -o ../codex-cli-integration-$(date +%F).zip HEAD
-```

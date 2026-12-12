@@ -41,7 +41,7 @@ On `MOVE FAILED` stop and copy nothing. The skill uses `$B/pkg` to migrate an ol
 The installed rules (`~/.claude/codex-rules.md`) live outside these directories, so the import in
 `CLAUDE.md` keeps working until the skill rewrites the file.
 
-Then, from the root of the cloned repository or the unpacked archive:
+Then, from the root of the cloned repository:
 
 ```bash
 mkdir -p ~/.claude/skills
